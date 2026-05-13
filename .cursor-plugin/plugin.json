@@ -1,0 +1,24 @@
+{
+  "name": "roninforge-go",
+  "version": "1.0.0",
+  "description": "Modern Go 1.22, 1.23, 1.24 rules for Cursor. Teaches range-over-func iterators, log/slog, http.ServeMux method routing, errors.Is/As + %w wrapping, context-first APIs, and prevents io/ioutil, interface{}, panic(err), time.After leaks.",
+  "author": {
+    "name": "RoninForge",
+    "url": "https://roninforge.org"
+  },
+  "homepage": "https://github.com/RoninForge/roninforge-go",
+  "repository": "https://github.com/RoninForge/roninforge-go",
+  "license": "MIT",
+  "keywords": [
+    "go",
+    "golang",
+    "go-1.22",
+    "go-1.23",
+    "go-1.24",
+    "slog",
+    "iterators",
+    "context",
+    "errors",
+    "anti-patterns"
+  ]
+}

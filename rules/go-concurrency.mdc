@@ -1,0 +1,233 @@
+---
+description: "Goroutines, channels, context, and sync primitives. Covers structured concurrency, graceful shutdown, errgroup, and the patterns that prevent leaks."
+globs: ["**/*.go"]
+---
+
+# Go Concurrency
+
+## Goroutines need a lifecycle
+
+Every goroutine must have an answer to "how does this stop?". Options:
+
+1. It returns naturally (finite work).
+2. It returns when a channel closes.
+3. It returns when `ctx.Done()` fires.
+
+Anything else leaks.
+
+```go
+// CORRECT
+ctx, cancel := context.WithCancel(parent)
+defer cancel()
+
+go func() {
+    for {
+        select {
+        case <-ctx.Done():
+            return
+        case work := <-queue:
+            process(work)
+        }
+    }
+}()
+```
+
+## context.Context is the lifecycle token
+
+Pass it as the first parameter. Never store it in a struct field (one exception: `*http.Request` stores it internally; that is the language's domain, not yours).
+
+```go
+// CORRECT
+func (s *Service) Fetch(ctx context.Context, id string) (*User, error) { ... }
+
+// Always cancel timeouts
+ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+defer cancel()
+```
+
+`context.Background()` belongs at the top of main or in tests. Everywhere else, propagate the caller's context.
+
+## errgroup for fan-out / fan-in
+
+`golang.org/x/sync/errgroup` cancels the group on the first error. Use it instead of hand-rolling `sync.WaitGroup` + `chan error`.
+
+```go
+import "golang.org/x/sync/errgroup"
+
+func FetchAll(ctx context.Context, ids []string) ([]*User, error) {
+    g, ctx := errgroup.WithContext(ctx)
+    g.SetLimit(8)  // bound concurrency
+
+    out := make([]*User, len(ids))
+    for i, id := range ids {
+        g.Go(func() error {
+            u, err := fetch(ctx, id)
+            if err != nil { return fmt.Errorf("fetch %s: %w", id, err) }
+            out[i] = u
+            return nil
+        })
+    }
+    if err := g.Wait(); err != nil { return nil, err }
+    return out, nil
+}
+```
+
+`g.SetLimit(n)` caps live goroutines. Use it any time `ids` could be large.
+
+## Channels: rules of thumb
+
+- The sender closes. Never close on the receive side.
+- A nil channel blocks forever in both directions. Useful in `select`.
+- Use buffered channels only when you can name the buffer size (e.g., "exactly one ack"); arbitrary buffering hides backpressure bugs.
+- Closing a channel that already has buffered values is fine; readers drain then see zero-value with `ok=false`.
+
+```go
+// idiomatic producer/consumer
+done := make(chan struct{})
+ch := make(chan Work)
+
+go func() {
+    defer close(done)
+    for w := range ch { process(w) }
+}()
+
+for _, w := range work { ch <- w }
+close(ch)  // signal consumer to stop after drain
+<-done    // wait for consumer
+```
+
+## sync.WaitGroup
+
+Pass by pointer. `Add` before `go`. `Done` is `defer`d inside the goroutine.
+
+```go
+var wg sync.WaitGroup
+for _, item := range items {
+    wg.Add(1)
+    go func() {
+        defer wg.Done()
+        process(item)
+    }()
+}
+wg.Wait()
+```
+
+## sync.Mutex / sync.RWMutex
+
+Lock around the shortest possible critical section. The mutex protects a specific data structure, so it usually lives next to it:
+
+```go
+type Counter struct {
+    mu sync.Mutex
+    n  int
+}
+func (c *Counter) Inc() {
+    c.mu.Lock()
+    defer c.mu.Unlock()
+    c.n++
+}
+```
+
+`RWMutex` only helps if reads vastly outnumber writes and the read section is long enough that the extra atomic bookkeeping pays off. Otherwise stick with `Mutex`.
+
+## sync.Once
+
+For one-time initialisation that should be lazy and concurrency-safe.
+
+```go
+var (
+    cfg     *Config
+    cfgOnce sync.Once
+    cfgErr  error
+)
+func getCfg() (*Config, error) {
+    cfgOnce.Do(func() { cfg, cfgErr = loadCfg() })
+    return cfg, cfgErr
+}
+```
+
+## Graceful shutdown
+
+```go
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+defer stop()
+
+mux := http.NewServeMux()  // routes registered elsewhere
+
+srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+
+errCh := make(chan error, 1)
+go func() { errCh <- srv.ListenAndServe() }()
+
+select {
+case <-ctx.Done():
+    shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    defer cancel()
+    return srv.Shutdown(shutdownCtx)
+case err := <-errCh:
+    if errors.Is(err, http.ErrServerClosed) { return nil }
+    return err
+}
+```
+
+`signal.NotifyContext` (1.16+) cancels the context on SIGINT/SIGTERM. `srv.Shutdown` returns when in-flight requests complete or the shutdown context expires.
+
+## time.After in select loops leaks
+
+Already covered in anti-patterns. Repeating because it bites everyone:
+
+```go
+// WRONG - new timer per iteration, GC pressure
+for {
+    select {
+    case <-ch: handle()
+    case <-time.After(5 * time.Second): return
+    }
+}
+
+// CORRECT - reuse a single timer
+t := time.NewTimer(5 * time.Second)
+defer t.Stop()
+for {
+    select {
+    case <-ch:
+        handle()
+        if !t.Stop() { <-t.C }
+        t.Reset(5 * time.Second)
+    case <-t.C: return
+    }
+}
+```
+
+## Detect data races during tests
+
+Run tests with `-race`. CI should include `go test -race ./...`. The race detector is reliable, cheap to enable in tests, and catches concurrent map writes / unsynchronised counter bugs that escape review.
+
+## Atomic for counters, not shared state
+
+`sync/atomic` is for simple counters and flags. Anything more complex (a slice, a map, a struct of fields you want consistent together) needs a mutex.
+
+```go
+import "sync/atomic"
+
+var requests atomic.Int64
+requests.Add(1)
+n := requests.Load()
+```
+
+Do not use `atomic.Value` to share a struct unless you have measured the mutex contention; the readability cost is usually not worth it.
+
+## Channels of struct{} for signalling
+
+When the only thing that matters is "an event happened", send `struct{}{}`:
+
+```go
+done := make(chan struct{})
+go func() {
+    work()
+    close(done)
+}()
+<-done
+```
+
+`chan bool` works but signals to the reader that a true/false value carries meaning, which it does not.

@@ -1,0 +1,213 @@
+---
+description: "Go testing patterns: table tests, subtests, t.Cleanup, testing.TB, httptest, fuzzing, and testing/synctest (1.24 experimental, stable 1.25+). Agent-requested - apply when writing or reviewing _test.go files."
+---
+
+# Go Testing
+
+## Table-driven tests
+
+The default shape for any function with multiple inputs.
+
+```go
+func TestParseDuration(t *testing.T) {
+    cases := []struct {
+        name string
+        in   string
+        want time.Duration
+        err  bool
+    }{
+        {"seconds", "30s", 30 * time.Second, false},
+        {"minutes", "5m", 5 * time.Minute, false},
+        {"invalid", "abc", 0, true},
+    }
+    for _, tc := range cases {
+        t.Run(tc.name, func(t *testing.T) {
+            got, err := ParseDuration(tc.in)
+            if tc.err {
+                if err == nil { t.Fatal("want error, got nil") }
+                return
+            }
+            if err != nil { t.Fatalf("unexpected err: %v", err) }
+            if got != tc.want { t.Fatalf("got %v, want %v", got, tc.want) }
+        })
+    }
+}
+```
+
+`t.Run(tc.name, ...)` produces sub-test names, lets you run a single case with `go test -run 'TestParseDuration/seconds'`, and isolates failures.
+
+## t.Cleanup over defer
+
+`t.Cleanup` runs in reverse, after the test (and its subtests) finishes. It survives across helpers.
+
+```go
+func newServer(t *testing.T) *httptest.Server {
+    t.Helper()
+    srv := httptest.NewServer(handler())
+    t.Cleanup(srv.Close)
+    return srv
+}
+```
+
+## Accept testing.TB in helpers
+
+`testing.TB` is the interface both `*testing.T` and `*testing.B` satisfy. Helpers that work for both unit tests and benchmarks should take it.
+
+```go
+func loadFixture(tb testing.TB, name string) []byte {
+    tb.Helper()
+    b, err := os.ReadFile(filepath.Join("testdata", name))
+    if err != nil { tb.Fatalf("load %s: %v", name, err) }
+    return b
+}
+```
+
+## t.Helper() in test helpers
+
+Marks the function so failure lines point to the caller, not into the helper.
+
+## httptest for HTTP handlers
+
+```go
+func TestGetUser(t *testing.T) {
+    req := httptest.NewRequest(http.MethodGet, "/users/42", nil)
+    req.SetPathValue("id", "42")  // 1.22+ ServeMux path values
+    rec := httptest.NewRecorder()
+
+    h := &Handler{store: fakeStore{user: &User{ID: "42", Name: "Alice"}}}
+    h.GetUser(rec, req)
+
+    if rec.Code != http.StatusOK {
+        t.Fatalf("status %d, want 200", rec.Code)
+    }
+    var got User
+    if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+        t.Fatalf("decode: %v", err)
+    }
+    if got.ID != "42" { t.Errorf("id = %q, want 42", got.ID) }
+}
+```
+
+For client tests use `httptest.NewServer` and point your client at `srv.URL`.
+
+## Parallel tests
+
+Inside a subtest, call `t.Parallel()` to run alongside other parallel subtests in the same package.
+
+```go
+for _, tc := range cases {
+    t.Run(tc.name, func(t *testing.T) {
+        t.Parallel()
+        // tc is a per-iteration variable in 1.22+, safe to capture
+        ...
+    })
+}
+```
+
+Pre-1.22 needed `tc := tc` shadow; post-1.22 the for-loop variable is already per-iteration.
+
+## Fuzzing
+
+```go
+func FuzzParseURL(f *testing.F) {
+    f.Add("https://example.com/a?b=1")
+    f.Add("")
+    f.Fuzz(func(t *testing.T, s string) {
+        u, err := url.Parse(s)
+        if err != nil { return }
+        // round-trip property
+        if got := u.String(); got != s && got != "" {
+            // not always equal because of normalization - assert a weaker invariant
+            if _, err := url.Parse(got); err != nil {
+                t.Fatalf("round trip produced unparseable: %q", got)
+            }
+        }
+    })
+}
+```
+
+Run with `go test -fuzz=FuzzParseURL -fuzztime=30s`. Fuzz corpus lives under `testdata/fuzz/<TestName>/`.
+
+## Benchmarks
+
+```go
+func BenchmarkFoo(b *testing.B) {
+    for b.Loop() {  // 1.24+, replaces for i := 0; i < b.N; i++
+        foo()
+    }
+}
+```
+
+Pre-1.24:
+```go
+func BenchmarkFoo(b *testing.B) {
+    for i := 0; i < b.N; i++ { foo() }
+}
+```
+
+Run with `go test -bench=. -benchmem`. Always include `-benchmem`.
+
+## testing/synctest (1.24 experimental, stable 1.25+)
+
+Run timed code in a "bubble" with a fake clock. No more flaky tests waiting for real time.
+
+On Go 1.25 and later, just `import "testing/synctest"` and use it - no build tag, no `GOEXPERIMENT` env var. The example below shows the 1.24 opt-in form for projects still on that release.
+
+```go
+//go:build goexperiment.synctest
+
+import "testing/synctest"
+
+func TestTimeout(t *testing.T) {
+    synctest.Run(func() {
+        ch := make(chan int)
+        go func() {
+            time.Sleep(1 * time.Hour)
+            ch <- 1
+        }()
+        select {
+        case <-ch: // arrives instantly in the bubble
+        case <-time.After(2 * time.Hour):
+            t.Fatal("did not arrive")
+        }
+    })
+}
+```
+
+On Go 1.24 only: enable with `GOEXPERIMENT=synctest`. The API changed before stabilising in 1.25.
+
+On Go 1.25+: `testing/synctest` is stable - drop the build tag and the `GOEXPERIMENT` env var, just import `testing/synctest` directly.
+
+## Golden files
+
+For output-shape tests, write a `testdata/x.golden` file. Compare against it; regenerate with a `-update` flag.
+
+```go
+var update = flag.Bool("update", false, "update golden files")
+
+func TestRender(t *testing.T) {
+    got := render(input)
+    golden := filepath.Join("testdata", "render.golden")
+    if *update {
+        if err := os.WriteFile(golden, []byte(got), 0o644); err != nil { t.Fatal(err) }
+    }
+    want, err := os.ReadFile(golden)
+    if err != nil { t.Fatal(err) }
+    if got != string(want) {
+        t.Fatalf("output mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+    }
+}
+```
+
+## Test layout
+
+- Unit tests live next to the file: `users.go` + `users_test.go`.
+- Black-box tests (only public API) use the `_test` package suffix: `package users_test`.
+- Shared test helpers go in `internal/testutil/` or a `*_test.go` file with build tag.
+- Test fixtures go under `testdata/` (the Go tool ignores this directory).
+
+## What NOT to mock
+
+Don't mock `time.Now` by wiring a `Clock` interface through every call site. Inject the clock at the boundary (HTTP middleware sets a request-scoped time, tests can override). For most code, accept `time.Now()` and assert on the duration / shape, not the exact instant.
+
+Don't mock the `database/sql` driver. Use a real DB via testcontainers or `dockertest` for integration tests; unit tests should isolate logic from the DB entirely.

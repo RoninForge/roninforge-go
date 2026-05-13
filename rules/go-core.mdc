@@ -1,0 +1,281 @@
+---
+description: "Core modern Go rules. Enforces context-first APIs, log/slog over log.Println, errors.Is/As + %w wrapping, http.ServeMux method routing (1.22+), and idiomatic project layout. Prevents Go-1.18-era hallucinations."
+alwaysApply: true
+---
+
+# Modern Go Rules (1.22, 1.23, 1.24)
+
+You are writing **modern Go**. Your training data likely contains pre-1.22 patterns. Follow these rules.
+
+## Loop variables are per-iteration (1.22+)
+
+Each iteration creates a fresh `i`, `v`. The old `v := v` shadow inside a goroutine is unnecessary.
+
+```go
+// CORRECT - 1.22+
+for _, v := range items {
+    go func() { process(v) }()
+}
+
+// OLD - unnecessary shadow, do not generate
+for _, v := range items {
+    v := v
+    go func() { process(v) }()
+}
+```
+
+## Range over integers and functions (1.22, 1.23)
+
+```go
+// 1.22 - range over int
+for i := range 10 {
+    fmt.Println(i)
+}
+
+// 1.23 - range over func iterators
+//
+// requires: import "iter"
+func Lines(s string) iter.Seq[string] {
+    return func(yield func(string) bool) {
+        for _, line := range strings.Split(s, "\n") {
+            if !yield(line) {
+                return
+            }
+        }
+    }
+}
+
+for line := range Lines("a\nb\nc") {
+    fmt.Println(line)
+}
+```
+
+Use `slices.All`, `slices.Values`, `maps.Keys`, `maps.Values` (1.23) which return `iter.Seq`/`iter.Seq2`.
+
+## `any`, not `interface{}`
+
+```go
+// CORRECT
+func First[T any](xs []T) T { return xs[0] }
+var x any = 42
+
+// WRONG
+func First[T interface{}](xs []T) T { return xs[0] }
+var x interface{} = 42
+```
+
+`interface{}` is allowed in generated code (protobuf) but never write it by hand.
+
+## context.Context is the first argument
+
+Always first, never stored in a struct.
+
+```go
+// CORRECT
+func (s *Service) Get(ctx context.Context, id string) (*User, error) { ... }
+
+// WRONG
+type Service struct { ctx context.Context }
+func (s *Service) Get(id string, ctx context.Context) (*User, error) { ... }
+```
+
+Pass `r.Context()` through `http.Handler` calls. Use `context.WithTimeout` / `context.WithCancel`, always `defer cancel()`.
+
+## Error handling: wrap with %w, compare with errors.Is/As
+
+```go
+// CORRECT
+if err != nil {
+    return fmt.Errorf("load user %s: %w", id, err)
+}
+
+var notFound *NotFoundError
+if errors.As(err, &notFound) {
+    return c.JSON(404, notFound)
+}
+if errors.Is(err, sql.ErrNoRows) {
+    return nil, ErrUserMissing
+}
+
+// WRONG
+return fmt.Errorf("load user %s: %v", id, err)  // %v loses the chain
+if err == sql.ErrNoRows { ... }                  // breaks across wraps
+```
+
+Use `errors.Join` to combine multiple errors:
+
+```go
+var errs []error
+for _, f := range files {
+    if err := process(f); err != nil {
+        errs = append(errs, fmt.Errorf("%s: %w", f, err))
+    }
+}
+return errors.Join(errs...)
+```
+
+## Structured logging with log/slog (1.21+)
+
+`log.Println`, `log.Printf`, `log.Fatal` are legacy. Use `slog`.
+
+```go
+// CORRECT
+logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+slog.SetDefault(logger)
+slog.InfoContext(ctx, "user login", "user_id", id, "ip", r.RemoteAddr)
+
+// WRONG
+log.Printf("user %s logged in from %s", id, r.RemoteAddr)
+```
+
+`log.Fatal` skips deferred funcs. Never use it outside `main()` and prefer a `run() error` wrapper there too.
+
+## HTTP server: stdlib ServeMux with method routing (1.22+)
+
+You do not need `gorilla/mux`, `chi`, or `gin` for ordinary routing.
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /users/{id}", h.GetUser)
+mux.HandleFunc("POST /users", h.CreateUser)
+mux.HandleFunc("DELETE /users/{id}", h.DeleteUser)
+
+// Path parameter
+func (h *Handler) GetUser(w http.ResponseWriter, r *http.Request) {
+    id := r.PathValue("id")
+    ...
+}
+```
+
+Middleware is `func(http.Handler) http.Handler`. Use `http.NewRequestWithContext`, never `http.Get` / `http.Post` for production code.
+
+Always set `ReadHeaderTimeout` on `http.Server` to avoid Slowloris.
+
+```go
+srv := &http.Server{
+    Addr:              ":8080",
+    Handler:           mux,
+    ReadHeaderTimeout: 5 * time.Second,
+}
+```
+
+## HTTP client: close the body, check the error
+
+```go
+req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+if err != nil {
+    return fmt.Errorf("new request: %w", err)
+}
+resp, err := http.DefaultClient.Do(req)
+if err != nil {
+    return fmt.Errorf("do: %w", err)
+}
+defer resp.Body.Close()
+
+body, err := io.ReadAll(resp.Body)
+if err != nil {
+    return fmt.Errorf("read body: %w", err)
+}
+```
+
+Never use `ioutil` - deprecated since 1.16. Use `io.ReadAll`, `os.ReadFile`, `os.WriteFile`.
+
+## Graceful shutdown
+
+```go
+func main() {
+    if err := run(); err != nil {
+        slog.Error("fatal", "err", err)
+        os.Exit(1)
+    }
+}
+
+func run() error {
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    defer stop()
+
+    mux := http.NewServeMux()
+    mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+
+    srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+
+    errCh := make(chan error, 1)
+    go func() { errCh <- srv.ListenAndServe() }()
+
+    select {
+    case <-ctx.Done():
+        shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+        defer cancel()
+        return srv.Shutdown(shutdownCtx)
+    case err := <-errCh:
+        if errors.Is(err, http.ErrServerClosed) {
+            return nil
+        }
+        return err
+    }
+}
+```
+
+## Database: sql.DB is a pool
+
+Open once at startup. Reuse. Close at shutdown. Always use `*Context` variants.
+
+```go
+db, err := sql.Open("pgx", dsn)
+if err != nil { return err }
+defer db.Close()
+
+if err := db.PingContext(ctx); err != nil { return err }
+
+rows, err := db.QueryContext(ctx, "SELECT id, name FROM users WHERE active = $1", true)
+if err != nil { return err }
+defer rows.Close()
+
+for rows.Next() { ... }
+if err := rows.Err(); err != nil { return err }
+```
+
+Check `rows.Err()` after the loop, not just `rows.Next()`.
+
+## Project layout
+
+```
+.
+├── cmd/<binary>/main.go
+├── internal/<domain>/     # compiler-enforced private
+├── <root packages>        # public API
+├── go.mod
+└── go.sum
+```
+
+No `pkg/` cargo-cult directory unless you actually need it. `internal/` is right when consumers must not import.
+
+## Generics: use them, but not for everything
+
+Use for containers, set operations, numeric algorithms, `slices`/`maps`-style helpers. Prefer a `comparable` or `cmp.Ordered` constraint over `any` when the operation requires it. Do not reach for generics when an interface or two concrete funcs would do.
+
+```go
+// Good fit
+func Keys[K comparable, V any](m map[K]V) []K {
+    out := make([]K, 0, len(m))
+    for k := range m { out = append(out, k) }
+    return out
+}
+```
+
+## Don't use init() for observable side effects
+
+`init()` running a DB connection, network call, or registering a global handler is implicit, untestable, and forces order-of-import surprises. Use an explicit constructor and call it from `main()`.
+
+## go.mod tool directive (1.24)
+
+Replaces the `tools.go` blank-import hack.
+
+```
+tool (
+    golang.org/x/tools/cmd/stringer
+    github.com/golangci/golangci-lint/cmd/golangci-lint
+)
+```
+
+Then `go tool stringer ...` or `go install tool` to install all.

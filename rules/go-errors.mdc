@@ -1,0 +1,195 @@
+---
+description: "Go error handling: wrap with %w, compare with errors.Is and errors.As, sentinel errors, errors.Join for aggregation, and when to panic."
+globs: ["**/*.go"]
+---
+
+# Go Error Handling
+
+Go has no exceptions. Errors are values. Treat them like any other return value: handle, transform, or propagate.
+
+## The wrap-and-check pattern
+
+Wrap at every boundary so the caller can decide. Wrap with `%w`. Compare with `errors.Is` / `errors.As`.
+
+```go
+func (s *Store) GetUser(ctx context.Context, id string) (*User, error) {
+    var u User
+    err := s.db.QueryRowContext(ctx, "SELECT id, name FROM users WHERE id=$1", id).
+        Scan(&u.ID, &u.Name)
+    if err != nil {
+        if errors.Is(err, sql.ErrNoRows) {
+            return nil, ErrNotFound
+        }
+        return nil, fmt.Errorf("get user %s: %w", id, err)
+    }
+    return &u, nil
+}
+```
+
+## Sentinel errors
+
+Exported `var ErrXxx = errors.New("...")` for cases callers must distinguish.
+
+```go
+// internal/users/users.go
+var (
+    ErrNotFound      = errors.New("user not found")
+    ErrAlreadyExists = errors.New("user already exists")
+)
+
+// caller
+if errors.Is(err, users.ErrNotFound) {
+    return c.JSON(404, problem("user not found"))
+}
+```
+
+## Typed error structs when you need data
+
+```go
+type ValidationError struct {
+    Field   string
+    Message string
+}
+func (e *ValidationError) Error() string {
+    return fmt.Sprintf("%s: %s", e.Field, e.Message)
+}
+
+// later
+var ve *ValidationError
+if errors.As(err, &ve) {
+    return c.JSON(400, map[string]string{"field": ve.Field, "error": ve.Message})
+}
+```
+
+Define `Unwrap()` if your error wraps another:
+
+```go
+type DBError struct {
+    Op  string
+    Err error
+}
+func (e *DBError) Error() string  { return fmt.Sprintf("%s: %v", e.Op, e.Err) }
+func (e *DBError) Unwrap() error  { return e.Err }
+```
+
+## errors.Join for accumulating
+
+```go
+func ProcessAll(ctx context.Context, items []Item) error {
+    var errs []error
+    for _, it := range items {
+        if err := process(ctx, it); err != nil {
+            errs = append(errs, fmt.Errorf("item %s: %w", it.ID, err))
+        }
+    }
+    return errors.Join(errs...)  // nil if errs is empty
+}
+```
+
+`errors.Join` returns nil if every entry is nil. `errors.Is`/`errors.As` traverse the joined chain.
+
+## Do not lose the chain with %v
+
+```go
+// WRONG - chain ends here
+return fmt.Errorf("load: %v", err)
+
+// CORRECT
+return fmt.Errorf("load: %w", err)
+```
+
+`%v` is fine when you do not need the chain (logs, user-facing strings). `%w` is mandatory when the caller might want to `errors.Is` upstream.
+
+## Wrap at boundaries, not at every layer
+
+Wrap when you add useful context. Re-wrapping the same message at every layer is noise.
+
+```go
+// Noisy
+func A() error {
+    if err := B(); err != nil { return fmt.Errorf("a: %w", err) }
+    return nil
+}
+func B() error {
+    if err := C(); err != nil { return fmt.Errorf("b: %w", err) }
+    return nil
+}
+func C() error {
+    if err := op(); err != nil { return fmt.Errorf("c: %w", err) }
+    return nil
+}
+// Result: "a: b: c: op failed"
+
+// Better
+func A() error { return B() }
+func B() error { return C() }
+func C() error {
+    if err := op(); err != nil { return fmt.Errorf("doing thing X: %w", err) }
+    return nil
+}
+```
+
+## Never ignore errors silently
+
+```go
+// BAD
+data, _ := io.ReadAll(r)
+defer f.Close()
+
+// ACCEPTABLE - but be explicit about why
+_ = json.NewEncoder(w).Encode(payload) // best-effort write to response; client gone is fine
+
+// CORRECT for files you write - requires a named return so the defer can assign
+func save(data []byte) (err error) {
+    f, err := os.Create("out.json")
+    if err != nil { return err }
+    defer func() {
+        if cerr := f.Close(); cerr != nil && err == nil { err = cerr }
+    }()
+    _, err = f.Write(data)
+    return err
+}
+```
+
+If you genuinely want to ignore, assign to `_` and add a one-line comment explaining why a future reader should leave it alone.
+
+## When to panic
+
+Only for:
+- An unreachable branch in `default` of a `switch` over a closed enum.
+- A function precondition that, if violated, indicates a bug in the program (not bad input from a user).
+- Package init time invariants (e.g., regex parsing).
+
+```go
+var emailPattern = regexp.MustCompile(`^[^@]+@[^@]+$`)  // panic at init is fine, the regex never changes
+
+func divide(a, b int) int {
+    if b == 0 { panic("divide by zero") }  // programmer error
+    return a / b
+}
+```
+
+Recover only at goroutine boundaries (HTTP handler middleware, worker top-level) and only to log + restart the goroutine.
+
+## errors.Is and errors.As on wrapped errors
+
+`errors.Is` walks the chain; `errors.As` does too.
+
+```go
+err := fmt.Errorf("outer: %w", fmt.Errorf("middle: %w", io.EOF))
+errors.Is(err, io.EOF) // true
+
+var ne *net.OpError
+errors.As(err, &ne) // walks the chain looking for *net.OpError
+```
+
+## Common stdlib sentinels worth knowing
+
+- `io.EOF` - normal end of stream
+- `io.ErrUnexpectedEOF` - stream ended mid-record
+- `os.ErrNotExist`, `os.ErrPermission` - file system
+- `context.Canceled`, `context.DeadlineExceeded` - context cancellation
+- `sql.ErrNoRows`, `sql.ErrTxDone`
+- `http.ErrServerClosed` - returned by `Server.Shutdown`, expected on graceful stop
+
+Check `context.Canceled` first in HTTP handlers; do not log it as an error.

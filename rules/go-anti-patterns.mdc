@@ -1,0 +1,375 @@
+---
+description: "Anti-pattern detector for Go. Catches io/ioutil, interface{}, panic(err), time.After leaks, defer-in-loop, WaitGroup by value, log.Println, http.Get without context, ignored errors, and other common LLM regressions."
+alwaysApply: true
+---
+
+# Go Anti-Patterns
+
+Reject these patterns in generated code. Each entry has a BAD example and the CORRECT replacement.
+
+## 1. `io/ioutil` (deprecated since 1.16)
+
+```go
+// BAD
+data, _ := ioutil.ReadAll(resp.Body)
+b, _ := ioutil.ReadFile("config.json")
+
+// CORRECT
+data, err := io.ReadAll(resp.Body)
+b, err := os.ReadFile("config.json")
+```
+
+## 2. `interface{}` in handwritten code
+
+```go
+// BAD
+var x interface{} = 42
+func Print(v interface{}) { ... }
+
+// CORRECT
+var x any = 42
+func Print(v any) { ... }
+```
+
+## 3. `panic(err)` for normal errors
+
+```go
+// BAD
+if err != nil { panic(err) }
+
+// CORRECT
+if err != nil { return fmt.Errorf("operation: %w", err) }
+```
+
+Panic is reserved for impossible-state programming bugs, never for input validation or expected I/O failures.
+
+## 4. `time.After` inside a `select` loop (leak)
+
+`time.After` allocates a new timer on every call. In a hot loop those timers accumulate until the duration expires.
+
+```go
+// BAD
+for {
+    select {
+    case msg := <-ch:
+        handle(msg)
+    case <-time.After(5 * time.Second):
+        return
+    }
+}
+
+// CORRECT
+t := time.NewTimer(5 * time.Second)
+defer t.Stop()
+for {
+    select {
+    case msg := <-ch:
+        handle(msg)
+        if !t.Stop() { <-t.C }
+        t.Reset(5 * time.Second)
+    case <-t.C:
+        return
+    }
+}
+```
+
+## 5. `defer` inside a loop (resource pile-up)
+
+All deferred calls fire at function return, not per-iteration.
+
+```go
+// BAD
+for _, path := range paths {
+    f, _ := os.Open(path)
+    defer f.Close()
+    process(f)
+}
+
+// CORRECT - wrap in an inline function so defer runs each iteration
+for _, path := range paths {
+    func() {
+        f, err := os.Open(path)
+        if err != nil {
+            slog.Warn("open failed", "path", path, "err", err)
+            return
+        }
+        defer f.Close()
+        process(f)
+    }()
+}
+```
+
+## 6. `sync.WaitGroup` passed by value
+
+A copy of a `WaitGroup` is a fresh one. The original is never decremented.
+
+```go
+// BAD
+func run(wg sync.WaitGroup) {
+    defer wg.Done()
+    work()
+}
+
+// CORRECT
+func run(wg *sync.WaitGroup) {
+    defer wg.Done()
+    work()
+}
+```
+
+Same for `sync.Mutex`, `sync.RWMutex`, `sync.Once` - always pass by pointer.
+
+## 7. Shadowed `err` from `:=`
+
+```go
+// BAD
+var err error
+if err := load(); err != nil { return err }
+if err != nil { return err }  // outer err is still nil
+
+// CORRECT
+if err := load(); err != nil { return err }
+// or fully handle inside the block
+```
+
+## 8. Map iteration order assumed deterministic
+
+```go
+// BAD
+for k, v := range m {
+    out = append(out, fmt.Sprintf("%s=%s", k, v))
+}
+// produces non-deterministic test output
+
+// CORRECT (Go 1.23+: slices.Sorted accepts an iter.Seq, maps.Keys returns one)
+keys := slices.Sorted(maps.Keys(m))
+for _, k := range keys {
+    out = append(out, fmt.Sprintf("%s=%s", k, m[k]))
+}
+// Go 1.22 equivalent:
+//   keys := make([]string, 0, len(m))
+//   for k := range m { keys = append(keys, k) }
+//   slices.Sort(keys)
+```
+
+## 9. Nil interface containing nil concrete value
+
+```go
+// BAD
+func get() error {
+    var e *MyErr = nil
+    return e  // returns non-nil interface holding nil *MyErr
+}
+if get() != nil { /* always true! */ }
+
+// CORRECT
+func get() error {
+    var e *MyErr
+    if shouldFail() { e = &MyErr{} }
+    if e == nil { return nil }
+    return e
+}
+```
+
+## 10. `http.Get` / `http.Post` in production code (no context)
+
+```go
+// BAD
+resp, err := http.Get("https://api.example.com/users/42")
+
+// CORRECT
+req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example.com/users/42", nil)
+if err != nil { return fmt.Errorf("new request: %w", err) }
+resp, err := http.DefaultClient.Do(req)
+if err != nil { return fmt.Errorf("do: %w", err) }
+defer resp.Body.Close()
+```
+
+## 11. Response body not closed
+
+```go
+// BAD
+resp, _ := client.Do(req)
+body, _ := io.ReadAll(resp.Body)
+// resp.Body is never Closed - connection leak
+
+// CORRECT
+resp, err := client.Do(req)
+if err != nil { return err }
+defer resp.Body.Close()
+body, err := io.ReadAll(resp.Body)
+```
+
+## 12. Ignored `Close()` errors on writes
+
+For files you write to or DB transactions, the `Close` / `Commit` error matters - it can hold the actual write failure.
+
+```go
+// BAD
+f, _ := os.Create("out.json")
+f.Write(data)
+f.Close()  // error discarded
+
+// CORRECT - note the named return so the deferred Close can assign to it
+func save(data []byte) (err error) {
+    f, err := os.Create("out.json")
+    if err != nil { return err }
+    defer func() {
+        if cerr := f.Close(); cerr != nil && err == nil { err = cerr }
+    }()
+    if _, err := f.Write(data); err != nil { return err }
+    return nil
+}
+```
+
+## 13. `err == SomeErr` instead of `errors.Is`
+
+```go
+// BAD
+if err == sql.ErrNoRows { ... }
+
+// CORRECT
+if errors.Is(err, sql.ErrNoRows) { ... }
+```
+
+`==` fails as soon as anyone wraps the error with `%w`.
+
+## 14. `fmt.Errorf("...: %v", err)` loses the chain
+
+```go
+// BAD
+return fmt.Errorf("load user: %v", err)
+
+// CORRECT
+return fmt.Errorf("load user: %w", err)
+```
+
+`%v` formats the error message but breaks `errors.Is` / `errors.As`. `%w` wraps it so unwrapping works.
+
+When in doubt, default to `%w`. `%v` is only acceptable when the result is a user-facing string that the caller never inspects with `errors.Is` / `errors.As` (see `go-errors.mdc` for the boundary rule).
+
+## 15. `log.Println`, `log.Printf`, `log.Fatal`
+
+```go
+// BAD
+log.Printf("processed %d items", n)
+log.Fatal("could not connect")
+
+// CORRECT
+slog.InfoContext(ctx, "processed items", "count", n)
+return fmt.Errorf("connect: %w", err)  // and let main exit non-zero
+```
+
+`log.Fatal` calls `os.Exit(1)` which skips deferred funcs (no DB close, no buffer flush).
+
+## 16. Goroutines launched without lifecycle
+
+```go
+// BAD
+go func() {
+    for {
+        process()
+    }
+}()
+
+// CORRECT - tie to context, use WaitGroup if you need to join
+ctx, cancel := context.WithCancel(parent)
+defer cancel()
+
+var wg sync.WaitGroup
+wg.Add(1)
+go func() {
+    defer wg.Done()
+    for {
+        select {
+        case <-ctx.Done(): return
+        default:           process()
+        }
+    }
+}()
+```
+
+## 17. `os.Exit` skips defers
+
+```go
+// BAD
+func main() {
+    f, _ := os.Open("input")
+    defer f.Close()  // never runs
+    if bad { os.Exit(1) }
+}
+
+// CORRECT
+func main() {
+    if err := run(); err != nil {
+        slog.Error("fatal", "err", err)
+        os.Exit(1)
+    }
+}
+func run() error {
+    f, err := os.Open("input")
+    if err != nil { return err }
+    defer f.Close()
+    ...
+}
+```
+
+## 18. `init()` doing observable work
+
+A package-level `init()` opening DB connections, reading env, or registering globals is implicit and untestable.
+
+```go
+// BAD
+func init() {
+    db, _ = sql.Open("pgx", os.Getenv("DSN"))
+}
+
+// CORRECT - explicit constructor called from main
+func New(cfg Config) (*Store, error) {
+    db, err := sql.Open("pgx", cfg.DSN)
+    if err != nil { return nil, fmt.Errorf("open db: %w", err) }
+    return &Store{db: db}, nil
+}
+```
+
+## 19. `fmt.Sprintf` for hot-path string concatenation
+
+```go
+// BAD
+s := ""
+for _, p := range parts {
+    s = fmt.Sprintf("%s%s", s, p)
+}
+
+// CORRECT
+var sb strings.Builder
+for _, p := range parts {
+    sb.WriteString(p)
+}
+s := sb.String()
+```
+
+## 20. `math/rand` without seeding (and not v2)
+
+Pre-1.20 code seeded `math/rand` from `time.Now().UnixNano()`. Since 1.20 the default source is auto-seeded; in 1.22 prefer `math/rand/v2`.
+
+```go
+// BAD - rand.Seed deprecated since 1.20 (auto-seeded), and v1 lacks generics
+rand.Seed(time.Now().UnixNano())
+n := rand.Intn(100)
+
+// CORRECT - math/rand/v2 (1.22+)
+n := rand.IntN(100)
+```
+
+For tokens / passwords / API keys use `crypto/rand`, never `math/rand`. The two packages share the `rand` name - if you use both in the same file, alias one of them.
+
+```go
+import (
+    "crypto/rand"
+    mrand "math/rand/v2"
+)
+
+token := rand.Text()      // crypto/rand.Text in 1.24+, ~130 bits entropy
+n := mrand.IntN(100)      // math/rand/v2 for non-crypto randomness
+```
